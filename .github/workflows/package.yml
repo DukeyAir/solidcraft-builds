@@ -1,0 +1,56 @@
+# Turns a finished build (a release of this repository) into a signed pacman package and updates
+# the pacman repository in the release `pacman`. Called by build.yml; can also be run by hand.
+name: Pacman package
+
+on:
+  workflow_call:
+    inputs:
+      tag:
+        type: string
+        required: true
+    secrets:
+      SIGNING_KEY:
+        required: false
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release to package, such as v0.76.0-partshelf.941d847
+        required: true
+
+permissions:
+  contents: write
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  package:
+    runs-on: ubuntu-latest
+    container: archlinux:base-devel
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: ${{ inputs.tag }}
+    steps:
+      - name: Tools
+        run: pacman -Syu --noconfirm --needed git github-cli
+      - uses: actions/checkout@v4
+      - name: Package, sign and publish
+        env:
+          SIGNING_KEY: ${{ secrets.SIGNING_KEY }}
+        run: |
+          if [ -z "$SIGNING_KEY" ]; then
+            echo "::warning::The secret SIGNING_KEY is missing (local/make-signing-key.sh): no pacman package."
+            exit 0
+          fi
+          gh release download "$TAG" -D dl
+          (cd dl && sha256sum --strict -c SHA256SUMS.txt)
+          useradd -m builder
+          mkdir work && chown builder work
+          # Only the user that packs gets the key, and only through a pipe.
+          run() { setpriv --reuid builder --regid builder --init-groups env -u SIGNING_KEY -u GH_TOKEN HOME=/home/builder "$@"; }
+          printf '%s\n' "$SIGNING_KEY" | run gpg --batch --quiet --import
+          key=$(run gpg --batch --with-colons --list-secret-keys | awk -F: '$1=="fpr"{print $10; exit}')
+          run GPGKEY="$key" WORK_ROOT="$PWD/work" scripts/package.sh "$TAG" dl/solidcraft-linux-x86_64.tar.gz work/out
+          scripts/publish-pacman.sh work/out

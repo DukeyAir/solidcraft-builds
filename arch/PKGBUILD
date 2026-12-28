@@ -1,0 +1,29 @@
+# Packs the binaries of a release of this repository. Run by scripts/package.sh, which sets the
+# variables and puts `bin/` (the programs) and `src-assets/` (upstream's files) next to this file.
+pkgname=solidcraft-partshelf
+pkgver=${SC_VERSION:?}
+pkgrel=${SC_PKGREL:?}
+pkgdesc='Parametric 3D CAD, with the Partshelf panel (unofficial build)'
+arch=(x86_64)
+url='https://github.com/DukeyAir/solidcraft-builds'
+license=('MIT OR Apache-2.0')
+depends=(glibc libgcc hicolor-icon-theme libxkbcommon libxkbcommon-x11 wayland libx11 libxcb
+  libxcursor libxi vulkan-icd-loader)
+optdepends=('xdg-desktop-portal: file dialogs')
+provides=("solidcraft=$pkgver")
+conflicts=(solidcraft)
+options=(!strip !debug)
+
+package() {
+  local id=io.tangencylabs.solidcraft assets="$startdir/src-assets/assets" size
+  install -Dm755 -t "$pkgdir/usr/bin" "$startdir/bin/solidcraft" "$startdir/bin/solidcraft-cli"
+  install -Dm644 -t "$pkgdir/usr/share/applications" "$assets/platforms/linux/$id".*desktop
+  install -Dm644 "$assets/platforms/linux/$id.mime.xml" "$pkgdir/usr/share/mime/packages/$id.xml"
+  for size in 16 24 32 48 64 128 256 512; do
+    install -Dm644 -t "$pkgdir/usr/share/icons/hicolor/${size}x$size/apps" \
+      "$assets/icons/app/linux/exports/hicolor/${size}x$size/apps/$id.png"
+    install -Dm644 -t "$pkgdir/usr/share/icons/hicolor/${size}x$size/mimetypes" \
+      "$assets/icons/documents/linux/exports/hicolor/${size}x$size/mimetypes/"*.png
+  done
+  install -Dm644 -t "$pkgdir/usr/share/licenses/$pkgname" "$startdir"/bin/{LICENSE-*,NOTICE,THIRD-PARTY-LICENSES.txt}
+}

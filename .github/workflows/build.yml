@@ -139,8 +139,18 @@ jobs:
               --notes "Unofficial build of SolidCraft $RELEASE with the commits of DukeyAir/solidcraft@$COMMIT on top. Linux x86_64, unsigned."
           fi
 
+  pacman:
+    needs: [check, release]
+    permissions:
+      contents: write
+    uses: ./.github/workflows/package.yml
+    with:
+      tag: ${{ needs.check.outputs.tag }}
+    secrets:
+      SIGNING_KEY: ${{ secrets.SIGNING_KEY }}
+
   report:
-    needs: [check, build, release]
+    needs: [check, build, release, pacman]
     if: ${{ failure() && needs.check.outputs.tag != '' }}
     runs-on: ubuntu-latest
     permissions:
