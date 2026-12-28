@@ -1,0 +1,145 @@
+# Builds SolidCraft with the Partshelf panel for Linux whenever upstream publishes a release
+# (or the fork's partshelf branch changes), and publishes it as a release of this repository.
+name: Build
+
+on:
+  schedule:
+    - cron: '23 */3 * * *'
+  workflow_dispatch:
+    inputs:
+      force:
+        description: Build even if this version is already built or failed before
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build
+  cancel-in-progress: false
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      issues: read
+      actions: write
+    outputs:
+      tag: ${{ steps.check.outputs.tag }}
+      release: ${{ steps.check.outputs.release }}
+      commit: ${{ steps.check.outputs.commit }}
+      build: ${{ steps.check.outputs.build }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+      # GitHub switches off schedules in public repositories without commits for 60 days.
+      - name: Keep the schedule alive
+        continue-on-error: true
+        run: gh api -X PUT "repos/$GITHUB_REPOSITORY/actions/workflows/build.yml/enable"
+      - id: check
+        env:
+          FORCE: ${{ inputs.force || false }}
+        run: scripts/check.sh
+
+  build:
+    needs: check
+    if: needs.check.outputs.build == 'true'
+    # The oldest hosted image, so the binaries only need glibc 2.35.
+    runs-on: ubuntu-22.04
+    timeout-minutes: 300
+    env:
+      TAG: ${{ needs.check.outputs.tag }}
+      RELEASE: ${{ needs.check.outputs.release }}
+      COMMIT: ${{ needs.check.outputs.commit }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Make room on the disk
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h /
+      - name: Replay the fork's commits onto the release
+        run: scripts/prepare.sh solidcraft "$RELEASE" "$COMMIT"
+      - name: Rust toolchain (from rust-toolchain.toml)
+        working-directory: solidcraft
+        run: rustc --version && cargo --version
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: solidcraft
+          key: linux
+      - name: Build
+        working-directory: solidcraft
+        env:
+          CARGO_INCREMENTAL: 0
+          CARGO_PROFILE_RELEASE_DEBUG: 'false'
+        run: |
+          # "-test" makes SolidCraft's own updater leave this build alone.
+          export SOLIDCRAFT_VERSION="${RELEASE#v}-test+partshelf.${COMMIT:0:7}"
+          export SOLIDCRAFT_BUILD_DATE="$(date -u +%Y-%m-%d)"
+          cargo build --release --locked -p solidcraft -p solidcraft-cli
+      - name: Package
+        run: |
+          mkdir -p dist
+          install -m755 solidcraft/target/release/solidcraft solidcraft/target/release/solidcraft-cli dist/
+          strip dist/solidcraft dist/solidcraft-cli
+          dist/solidcraft --version
+          dist/solidcraft-cli --version
+          cp solidcraft/LICENSE-* solidcraft/NOTICE solidcraft/THIRD-PARTY-LICENSES.txt dist/
+          tar -C dist -czf solidcraft-linux-x86_64.tar.gz .
+          sha256sum solidcraft-linux-x86_64.tar.gz > SHA256SUMS.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux
+          path: |
+            solidcraft-linux-x86_64.tar.gz
+            SHA256SUMS.txt
+          compression-level: 0
+          retention-days: 3
+          if-no-files-found: error
+
+  release:
+    needs: [check, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: ${{ needs.check.outputs.tag }}
+      RELEASE: ${{ needs.check.outputs.release }}
+      COMMIT: ${{ needs.check.outputs.commit }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: linux
+      - name: Publish
+        run: |
+          # Only a forced build finds an existing release: replace its files.
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" --clobber solidcraft-linux-x86_64.tar.gz SHA256SUMS.txt
+          else
+            gh release create "$TAG" solidcraft-linux-x86_64.tar.gz SHA256SUMS.txt --latest \
+              --title "SolidCraft ${RELEASE#v} + Partshelf" \
+              --notes "Unofficial build of SolidCraft $RELEASE with the commits of DukeyAir/solidcraft@$COMMIT on top. Linux x86_64, unsigned."
+          fi
+
+  report:
+    needs: [check, build, release]
+    if: ${{ failure() && needs.check.outputs.tag != '' }}
+    runs-on: ubuntu-latest
+    permissions:
+      issues: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TITLE: "Build failed: ${{ needs.check.outputs.tag }}"
+      RUN: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+    steps:
+      - name: Open an issue (once per version)
+        run: |
+          if gh issue list --state open -L 100 --json title -q '.[].title' | grep -qxF "$TITLE"; then exit 0; fi
+          gh issue create --title "$TITLE" --body "Log: $RUN
+
+          A conflict or a compile error needs the skill solidcraft-fork-update: fix the partshelf branch and push it, which starts a new build by itself. If it was only a hiccup, close this issue and the next scheduled run tries again."
